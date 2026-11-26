@@ -1581,3 +1581,50 @@ def test_train_script_silhouette_loss_requires_overlays():
     )
     with pytest.raises(ValueError, match="requires constraints with overlays"):
         script.silhouette_loss()
+
+
+def test_get_constraints_grayscale_option(tmp_path):
+    """'path.constraint_grayscale' converts overlay RGB to luminance in
+    memory (alpha preserved); off (default) keeps color."""
+    import numpy as np
+
+    from vdsds.representations.constraints import Constraint
+    from vdsds.representations.constraints import ConstraintManager
+    from vdsds.rendering.camera import Camera
+    from vdsds.rendering.view_state import Overlay
+    from vdsds.scripts.train_sds import TrainModelSDS
+
+    # Left half pure red, right half pure green, both opaque.
+    png = tmp_path / "color.png"
+    arr = np.zeros((32, 32, 4), np.uint8)
+    arr[:, :16, 0] = 255
+    arr[:, 16:, 1] = 255
+    arr[..., 3] = 255
+    Image.fromarray(arr, mode="RGBA").save(png)
+
+    camera = Camera(H=32, W=32)
+    constraints = {
+        "cid_c": Constraint(
+            view=ViewState(camera=camera, overlay=Overlay(str(png))),
+            prompt="",
+            type="image",
+        )
+    }
+
+    def _script(grayscale):
+        script = _train_script(constraints, device="cpu")
+        script.config = Config({"path": {"constraint_grayscale": grayscale}})
+        return script
+
+    color = _script(False).get_constraints()["cid_c"]
+    img = color.view.overlay.img.image()[0, :3]
+    assert (img[:, :, 0] > 0.9).any() and (img[:, :, 1] > 0.9).any()
+
+    gray = _script(True).get_constraints()["cid_c"]
+    gimg = gray.view.overlay.img.image()
+    rgb, alpha = gimg[0, :3], gimg[0, 3]
+    # All three channels equal (luminance), red half darker than green.
+    assert torch.allclose(rgb[0], rgb[1]) and torch.allclose(rgb[1], rgb[2])
+    lum_left, lum_right = rgb[0, :, :16].mean(), rgb[0, :, 16:].mean()
+    assert lum_right > lum_left  # green (0.587) vs red (0.299)
+    assert torch.allclose(alpha, torch.ones_like(alpha))

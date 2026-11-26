@@ -99,6 +99,11 @@ class ViewableScript(Script):
             # Constraints live in-memory by default; set 'constraints'
             # (or the CLI --constraints flag) to load/persist a JSON file.
             "path": {"model": None, "constraints": None},
+            # Load the constraint overlay images as black/white
+            # (luminance) versions instead of full color: matches the
+            # references to flat/gray render distributions and removes
+            # color mismatch from the paired DDS comparison.
+            "constraint_grayscale": False,
         }
     )
 

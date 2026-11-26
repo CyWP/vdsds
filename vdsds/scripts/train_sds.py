@@ -438,6 +438,12 @@ class TrainModelSDS(ViewableScript):
         --constraints flag). Returns empty when the config entry is None
         (the default); constraints are only ever loaded from the file.
 
+        With 'path.constraint_grayscale', every overlay image is
+        converted to its luminance in memory (alpha preserved) — the
+        references become black/white versions of themselves. The
+        transform is view-time only: overlays stay path-backed, so
+        serialization and the on-disk files are untouched.
+
         Returns:
             out: The id-keyed constraint dict.
         """
@@ -447,7 +453,24 @@ class TrainModelSDS(ViewableScript):
         path = path.get("constraints", None)
         if path is None:
             return {}
-        return ConstraintManager(Path(path)).items()
+        constraints = ConstraintManager(Path(path)).items()
+        if path.get("constraint_grayscale", False):
+            for constraint in constraints.values():
+                view = constraint.view
+                overlay = view.overlay if view is not None else None
+                if overlay is None or overlay.img is None:
+                    continue
+                img = overlay.img.image()  # (B, C, H, W)
+                rgb, alpha = img[:, :3], img[:, 3:4]
+                weights = torch.tensor(
+                    [0.299, 0.587, 0.114], device=img.device, dtype=img.dtype
+                )
+                luminance = (rgb * weights[None, :, None, None]).sum(
+                    dim=1, keepdim=True
+                )
+                gray = torch.cat([luminance.expand_as(rgb), alpha], dim=1)
+                overlay.img = Splimage(gray)
+        return constraints
 
     def _prune_constraint_losses(self):
         """Zeroes constraint-view loss weights with no qualifying
