@@ -1603,24 +1603,33 @@ def test_get_constraints_grayscale_option(tmp_path):
     Image.fromarray(arr, mode="RGBA").save(png)
 
     camera = Camera(H=32, W=32)
-    constraints = {
-        "cid_c": Constraint(
-            view=ViewState(camera=camera, overlay=Overlay(str(png))),
-            prompt="",
-            type="image",
-        )
-    }
+    constraint = Constraint(
+        view=ViewState(camera=camera, overlay=Overlay(str(png))),
+        prompt="",
+        type="image",
+    )
 
     def _script(grayscale):
-        script = _train_script(constraints, device="cpu")
-        script.config = Config({"path": {"constraint_grayscale": grayscale}})
-        return script
+        cpath = tmp_path / "constraints.json"
+        manager = ConstraintManager(cpath)
+        cid = manager.add(constraint.view, constraint.prompt, type="image")
+        script = _train_script({}, device="cpu")
+        script.config = Config(
+            {
+                "path": {
+                    "constraints": str(cpath),
+                    "constraint_grayscale": grayscale,
+                }
+            }
+        )
+        loaded = script.get_constraints()
+        return loaded[cid]
 
-    color = _script(False).get_constraints()["cid_c"]
+    color = _script(False)
     img = color.view.overlay.img.image()[0, :3]
     assert (img[:, :, 0] > 0.9).any() and (img[:, :, 1] > 0.9).any()
 
-    gray = _script(True).get_constraints()["cid_c"]
+    gray = _script(True)
     gimg = gray.view.overlay.img.image()
     rgb, alpha = gimg[0, :3], gimg[0, 3]
     # All three channels equal (luminance), red half darker than green.

@@ -450,10 +450,10 @@ class TrainModelSDS(ViewableScript):
         path = self.config.get("path", None)
         if path is None:
             return {}
-        path = path.get("constraints", None)
-        if path is None:
+        constraints_path = path.get("constraints", None)
+        if constraints_path is None:
             return {}
-        constraints = ConstraintManager(Path(path)).items()
+        constraints = ConstraintManager(Path(constraints_path)).items()
         if path.get("constraint_grayscale", False):
             for constraint in constraints.values():
                 view = constraint.view
