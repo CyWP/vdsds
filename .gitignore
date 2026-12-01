@@ -94,6 +94,8 @@ dist/
 outputs/
 experiments/multi_gen_runs/
 experiments/dds_constraint_runs/
+experiments/ab_color_smooth/
+experiments/smooth_run1/
 meshup-replica/
 
 # Experiment reports (solo-experiment contract)
