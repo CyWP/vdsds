@@ -93,6 +93,7 @@ dist/
 # Run artifacts
 outputs/
 experiments/multi_gen_runs/
+experiments/dds_constraint_runs/
 meshup-replica/
 
 # Experiment reports (solo-experiment contract)

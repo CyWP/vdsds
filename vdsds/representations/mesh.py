@@ -413,6 +413,62 @@ class Mesh(Model):
     def vertex_normal_alignment(self, vec: Float[Tensor, "N 3"]) -> Float[Tensor, N]:
         return (self.vertex_normals_normalized * vec).sum(dim=1)
 
+    def taubin_smooth(
+        self,
+        steps: int = 5,
+        lam: float = 0.5,
+        k: float = 0.1,
+        in_place: bool = False,
+    ) -> Mesh:
+        """Taubin (lambda | mu) smoothing of the vertex positions.
+
+        Each iteration applies one positive cotan-Laplacian step
+        (``V += lam * D^-1 L V``) followed by one negative step
+        (``V += mu * D^-1 L V``) with ``mu = 1 / (k - 1/lam) < 0``: the
+        pair forms a pass-band filter, so repeated iterations remove
+        high-frequency noise without the volume shrinkage of pure
+        Laplacian smoothing (Taubin 1995). The cotan Laplacian and its
+        degrees are computed once from the mesh's current positions and
+        kept fixed for all steps.
+
+        The smoothing is a pure geometry op: it detaches, so an
+        in-place call on a mesh with a gradient-bearing ``V`` cuts the
+        graph (intended for building fit targets).
+
+        Args:
+            steps: Number of full (lambda | mu) iterations.
+            lam: Positive step size, in (0, 2).
+            k: Pass-band parameter in (0, 1/lam), keeping mu negative.
+            in_place: Edit ``self.V`` in place; False smooths a copy.
+
+        Returns:
+            out: The smoothed mesh (``self`` when ``in_place``).
+        """
+        if not 0 < lam < 2:
+            raise ValueError(f"Taubin lambda must be in (0, 2); got {lam}.")
+        if not 0 < k < 1 / lam:
+            raise ValueError(
+                f"Taubin k must be in (0, 1/lam) with lam={lam}; got {k}."
+            )
+        mesh = self if in_place else self.copy()
+        with torch.no_grad():
+            L = mesh.L_cotan.coalesce()
+            idx = L.indices()
+            vals = L.values()
+            # Degrees live on the diagonal as negative entries; isolated
+            # vertices have none and are left unsmoothed (weight 0).
+            deg = torch.zeros(mesh.num_V, dtype=vals.dtype, device=vals.device)
+            diag = idx[0] == idx[1]
+            deg.scatter_add_(0, idx[0][diag], -vals[diag])
+            dinv = torch.where(deg > 0, 1.0 / deg.clamp_min(1e-8), 0.0)[:, None]
+            mu = 1.0 / (k - 1.0 / lam)
+            V = mesh.V.detach()
+            for _ in range(steps):
+                for s in (lam, mu):
+                    V = V + s * dinv * torch.sparse.mm(L, V)
+            mesh.V = V.contiguous()
+        return mesh
+
     def vertex_neighbours(self, v_idx: Int[Tensor, V]) -> Int[Tensor, E]:
         A_ptr, A_vals = self.adjacency
         return A_vals[A_ptr[v_idx] : A_ptr[v_idx + 1]]

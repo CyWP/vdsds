@@ -195,8 +195,8 @@ class SphericalGaussianBasis(nn.Module):
             lr: Adam learning rate for the optimization.
         """
         start = self.centroids[0] if self.batched_basis else self.centroids
-        if start.shape[0] < 2:
-            return  # nothing to disperse: the loss is constantly 0
+        if start.shape[0] < 2 or steps <= 0:
+            return  # nothing to disperse / no optimization requested
         centroids = start.detach().clone().requires_grad_(True)
         optimizer = torch.optim.Adam([centroids], lr=lr)
 

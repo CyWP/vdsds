@@ -11,6 +11,7 @@ from jaxtyping import Float
 from torch import Tensor
 
 from ..rendering import Camera, CameraCoordinates, LightSource, Renderer
+from ..rendering.conventions import FORWARD
 from ..rendering.light import cosine_sample_hemisphere
 from ..rendering.shader import (
     Albedo,
@@ -70,6 +71,63 @@ def _cotan_degree_inv(mesh) -> Float[Tensor, "V"]:
     vals = L.values()
     diag = vals[idx[0] == idx[1]]
     return 1.0 / (-diag).clamp_min(1e-8)
+
+
+def _fibonacci_directions(n: int, device) -> Float[Tensor, "M 3"]:
+    """N unit directions evenly distributed on the sphere (Fibonacci).
+
+    Args:
+        n: Number of directions.
+        device: Target device.
+
+    Returns:
+        out: Unit directions (n, 3).
+    """
+    i = torch.arange(n, device=device, dtype=torch.float32) + 0.5
+    polar = torch.acos(1 - 2 * i / n)
+    azim = torch.pi * (1 + 5**0.5) * i
+    return torch.stack(
+        [azim.cos() * polar.sin(), azim.sin() * polar.sin(), polar.cos()], dim=-1
+    )
+
+
+def _camera_at_direction(direction: Float[Tensor, "3"], radius: float, device) -> Camera:
+    """Camera positioned along `direction` (centroid -> camera) at `radius`.
+
+    Only the camera location matters for the deformation evaluation; the
+    roll around the direction is arbitrary. The rotation places the
+    default forward axis (0, 0, -1) onto the requested direction, matching
+    the default camera's placement convention (it sits at -Z).
+
+    Args:
+        direction: Unit camera-position direction, (3,).
+        radius: Camera distance from the origin.
+        device: Target device.
+
+    Returns:
+        out: Camera whose location is `radius * direction`.
+    """
+    direction = direction / direction.norm().clamp_min(1e-8)
+    fwd = torch.tensor(FORWARD, dtype=torch.float32, device=device)
+    axis = torch.linalg.cross(fwd, direction)
+    c = (fwd * direction).sum()
+    if c < -1 + 1e-6:
+        # Antipode: 180 degrees about any axis perpendicular to forward.
+        axis = torch.tensor([1.0, 0.0, 0.0], device=device)
+        Q = Quaternion.from_axis_angle(axis, torch.tensor(torch.pi, device=device))
+    elif axis.norm() < 1e-8:
+        Q = Quaternion.identity().to(device)
+    else:
+        # Quaternion.rotate_vector applies the conjugate (q* v q), i.e. the
+        # inverse of the from_axis_angle rotation; negate the angle so the
+        # forward axis lands on the requested direction.
+        Q = Quaternion.from_axis_angle(
+            axis / axis.norm(), -torch.acos(c.clamp(-1.0, 1.0))
+        )
+    return Camera(
+        H=64, W=64, F=60, co=CameraCoordinates(radius=radius, Q=Q)
+    ).to(device)
+
 
 
 class TrainModelSDS(ViewableScript):
@@ -203,6 +261,31 @@ class TrainModelSDS(ViewableScript):
             # Weight of the silhouette under-coverage (inverse) term;
             # 0 keeps the original over-coverage-only behavior.
             "silhouette_inverse": 0.0,
+            # Periodic Taubin-smoothing projection of the VD deformation
+            # (see TrainModelSDS.smooth_projection): every 'smooth_every'
+            # epochs (0 = off), 'smooth_meshes' deformed meshes are
+            # sampled around the view sphere, Taubin-smoothed
+            # ('smooth_taubin_steps' cotan lambda|mu iterations), and the
+            # deformation weights are fit to the smoothed meshes by
+            # 'smooth_fit_loops' gradient-descent loops at
+            # 'smooth_fit_lr' (Adam over J_deform.weights only). The fit
+            # residual is logged as 'smooth_residual' (before) and
+            # 'smooth_fit' (after).
+            "smooth_every": 0,
+            "smooth_meshes": 16,
+            # Direction sampling for the projection: 'random' (uniform on
+            # the sphere, fresh per event) or 'fibonacci' (fixed evenly
+            # distributed ring).
+            "smooth_sampling": "random",
+            "smooth_taubin_steps": 5,
+            "smooth_taubin_lambda": 0.5,
+            "smooth_taubin_k": 0.1,
+            "smooth_fit_loops": 10,
+            "smooth_fit_lr": 0.0025,
+            # Clear the outer optimizer's Adam moments for the deformation
+            # weights after each projection (they refer to the pre-projection
+            # parameter neighborhood).
+            "smooth_reset_optim": True,
             # Paired-noise DDS loss over 'image' constraints (see
             # TrainModelSDS.constraint_sds_loss and DeepFloydGuidance.
             # DDS): the constraint photo is the diffusion reference at
@@ -1009,6 +1092,7 @@ class TrainModelSDS(ViewableScript):
                 loss_dict = self.epoch_update(
                     optimizer, cameras, df, text_embeds, prompt_basis, len(prompts)
                 )
+                loss_dict.update(self._smooth_hook(optimizer, epoch))
                 self.log(epoch, loss_dict)
                 self._checkpoint(epoch)
                 self._render_hook(epoch)
@@ -2193,6 +2277,140 @@ class TrainModelSDS(ViewableScript):
             Y = torch.sparse.mm(L, D)  # (N, 3)
             loss = loss + (Y**2).mean()
         return loss / n
+
+    def _smooth_hook(self, optimizer: torch.optim.Optimizer, epoch: int) -> dict:
+        """Periodic Taubin-smoothing projection entry point.
+
+        Runs :meth:`smooth_projection` every ``loss.smooth_every`` epochs
+        (counted like the checkpoints: at the end of epoch N-1 for
+        ``smooth_every == N``). No-op without a view-dependent deformation
+        (the projection fits ``J_deform.weights``).
+
+        Args:
+            optimizer: The outer training optimizer (its Adam moments for
+                the deformation weights are cleared after the projection).
+            epoch: Index of the epoch that just completed.
+
+        Returns:
+            out: Log entries ('smooth_residual', 'smooth_fit') or empty.
+        """
+        every = self.config.loss.get("smooth_every", 0)
+        if not every or every <= 0 or (epoch + 1) % every != 0:
+            return {}
+        if not hasattr(self.model, "J_deform"):
+            print("Smoothing projection requires a view-dependent deformation; skipped.")
+            return {}
+        if not self.model.J_deform.weights.requires_grad:
+            print(
+                "Smoothing projection fits the deformation weights, but "
+                "'optim.train_weights' is false; skipped."
+            )
+            return {}
+        if int(self.config.loss.smooth_fit_loops) <= 0:
+            print("Smoothing projection needs 'loss.smooth_fit_loops' >= 1; skipped.")
+            return {}
+        return self.smooth_projection(optimizer)
+
+    def smooth_projection(self, optimizer: torch.optim.Optimizer) -> dict:
+        """Projects the VD deformation onto Taubin-smoothed versions of
+        its own deformed meshes.
+
+        The view-dependent deformation has no single mesh to smooth --
+        ``deformed(camera)`` is a per-direction Poisson solve of the
+        view-conditioned jacobian field -- so smoothing happens in
+        deformation space: 'smooth_meshes' (M) directions are sampled
+        around the view sphere (Fibonacci, filtered to the active
+        deform-range gate when one is set), each deformed mesh is
+        Taubin-smoothed in place ('smooth_taubin_steps' cotan lambda|mu
+        iterations), and the deformation weights are then fit to the
+        smoothed meshes by 'smooth_fit_loops' (L) Adam loops over
+        ``J_deform.weights`` only, minimizing the mean per-vertex squared
+        distance between the deformed meshes and their smoothed targets.
+
+        This runs under ``no_grad`` for the targets; the fit loops are
+        ordinary autograd through the (differentiable) Poisson solve. The
+        outer optimizer's Adam moments for the weights are cleared
+        afterwards ('loss.smooth_reset_optim') since they refer to the
+        pre-projection parameter neighborhood.
+
+        Args:
+            optimizer: The outer training optimizer.
+
+        Returns:
+            out: {'smooth_residual': mean fit loss before the loops,
+                'smooth_fit': mean fit loss after them}.
+        """
+        cfg = self.config.loss
+        device = self.device
+        center = self.model.model.centroid
+        sampling = str(cfg.get("smooth_sampling", "random"))
+        if sampling == "random":
+            # Fresh uniform directions per event; renormalized gaussians.
+            dirs = torch.randn(int(cfg.smooth_meshes), 3, device=device)
+            dirs = dirs / dirs.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        elif sampling == "fibonacci":
+            dirs = _fibonacci_directions(int(cfg.smooth_meshes), device)
+        else:
+            raise ValueError(
+                f"Smoothing sampling '{sampling}' is invalid; "
+                "choose from 'random', 'fibonacci'."
+            )
+        gate = getattr(self.model, "view_mask", None)
+        if gate is not None and getattr(self.model, "deform_range", None) is not None:
+            # Gate is defined on camera-position directions (= -delta);
+            # keep the sampled directions the deformation actually
+            # deforms at, falling back to all of them when too few pass.
+            keep = gate(-dirs)[:, 0] > 0.5
+            if int(keep.sum()) >= 4:
+                dirs = dirs[keep]
+            else:
+                print(
+                    "Smoothing projection: deform-range gate leaves < 4 "
+                    "sampled directions; using the full sphere."
+                )
+        cams, targets = [], []
+        with torch.no_grad():
+            for u in dirs:
+                cam = _camera_at_direction(u, radius=2.0, device=device)
+                data = self.model.deformed(cam)
+                data.taubin_smooth(
+                    steps=int(cfg.smooth_taubin_steps),
+                    lam=float(cfg.smooth_taubin_lambda),
+                    k=float(cfg.smooth_taubin_k),
+                    in_place=True,
+                )
+                cams.append(cam)
+                targets.append(data.V)
+        weights = self.model.J_deform.weights
+        # Nothing to project: the deformed meshes already match their
+        # smoothed versions. Skip the fit -- Adam's normalized steps would
+        # wander on a ~zero gradient.
+        residual = (
+            torch.stack(
+                [
+                    ((self.model.deformed(cam).V - t) ** 2).sum(dim=-1).mean()
+                    for cam, t in zip(cams, targets)
+                ]
+            )
+            .mean()
+            .item()
+        )
+        fit = residual
+        if residual > 1e-10:
+            fit_opt = torch.optim.Adam([weights], lr=float(cfg.smooth_fit_lr))
+            for _ in range(int(cfg.smooth_fit_loops)):
+                fit_opt.zero_grad()
+                losses = []
+                for cam, target in zip(cams, targets):
+                    V = self.model.deformed(cam).V
+                    losses.append(((V - target) ** 2).sum(dim=-1).mean())
+                loss = torch.stack(losses).mean()
+                loss.backward()
+                fit_opt.step()
+                fit = loss.item()
+        if bool(cfg.smooth_reset_optim):
+            optimizer.state.pop(weights, None)
+        return {"smooth_residual": residual, "smooth_fit": fit}
 
     def _adapt_dist(self, epoch: int):
         """Rescales the camera radius range to the current mesh bounding box.
