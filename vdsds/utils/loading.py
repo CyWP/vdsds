@@ -92,7 +92,8 @@ def load_obj(path: Path) -> dict[str, Shaped[Tensor, "..."]]:
         else:
             content[key] = [val]
     V = torch.tensor([[float(val) for val in entry] for entry in content["v"]])
-    uv_co = [[float(val) for val in entry] for entry in content["vt"]]
+    uv_co = [[float(val) for val in entry] for entry in content.get("vt", [])]
+    has_uv = len(uv_co) > 0
     uv_idx = []
     for entry in content["f"]:
         for i in range(len(entry) - 2):
@@ -106,7 +107,7 @@ def load_obj(path: Path) -> dict[str, Shaped[Tensor, "..."]]:
             F.append(face)
             if uv_face:
                 uv_idx.append(uv_face)
-    if len(uv_co):
+    if has_uv:
         try:
             mtl_path = path.parent / content["mtllib"][0][0]
             with open(mtl_path, "r") as f:
@@ -139,6 +140,11 @@ def load_obj(path: Path) -> dict[str, Shaped[Tensor, "..."]]:
         uv_co[:, 1] = 1 - uv_co[:, 1]
         uv_co = _normalize_uv(uv_co)
         V[:, 1] = -V[:, 1]
+    else:
+        # UV-less OBJ: flat UVs and no texture. The geometry-only path
+        # (model.name 'mesh') is the intended consumer here.
+        uv_co = torch.zeros((V.shape[0], 2), dtype=torch.float32)
+        uv_idx = torch.zeros((len(F), 3), dtype=torch.long)
     return {
         "V": V,
         "F": torch.tensor(F, dtype=torch.long),

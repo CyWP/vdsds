@@ -236,6 +236,70 @@ class ImgUtils:
 
     @staticmethod
     @torch.no_grad()
+    def background_color(
+        img: Float[Tensor, "B C H W"] | Float[Tensor, "C H W"],
+        num_samples: int = 4096,
+    ) -> Float[Tensor, "3"]:
+        """Pick a background color absent from an image's foreground.
+
+        Used for image-edit sources: the renderer composites the chosen
+        color behind the shaded subject, and a hue that is far from every
+        foreground color stays separable from the subject under both the
+        edit model and foreground matting. White is a poor default for a
+        white-and-brown cow, for example.
+
+        Args:
+            img: Image tensor in [0, 1], BCHW or CHW. RGBA inputs use
+                alpha > 0.5 to select foreground pixels; other inputs use
+                all pixels.
+            num_samples: Upper bound on foreground pixels scored (strided,
+                deterministic subsample).
+
+        Returns:
+            out: RGB color (3,) in [0, 1] on the input device.
+        """
+        if img.ndim == 3:
+            img = img[None]
+        if img.ndim != 4 or img.shape[1] not in (3, 4):
+            raise ValueError(
+                "background_color expects an RGB or RGBA BCHW/CHW image; "
+                f"got shape {tuple(img.shape)}."
+            )
+        device = img.device
+        # Permute to B H W C first: flattening B C H W directly would
+        # group channel slices into nonsense "pixels".
+        if img.shape[1] == 4:
+            rgb = img[:, :3].permute(0, 2, 3, 1)
+            alpha = img[:, 3:4].permute(0, 2, 3, 1)
+            pixels = rgb[alpha.expand_as(rgb) > 0.5].reshape(-1, 3)
+        else:
+            pixels = img[:, :3].permute(0, 2, 3, 1).reshape(-1, 3)
+        candidates = torch.tensor(
+            [
+                # Blue first: for achromatic subjects every candidate is
+                # equally distant, and blue is less likely than green to
+                # be reproduced as a chroma-key background by the editor.
+                [0.0, 0.0, 1.0],  # blue
+                [0.0, 1.0, 0.0],  # green
+                [1.0, 0.0, 1.0],  # magenta
+                [0.0, 1.0, 1.0],  # cyan
+                [1.0, 0.0, 0.0],  # red
+                [1.0, 1.0, 0.0],  # yellow
+            ],
+            device=device,
+            dtype=img.dtype,
+        )
+        if pixels.numel() == 0:
+            return candidates[0]
+        step = max(1, pixels.shape[0] // max(1, num_samples))
+        pixels = pixels[::step]
+        # 10th-percentile distance: a color is "suitable" only if even the
+        # foreground pixels closest to it remain far away.
+        dists = torch.cdist(candidates, pixels)
+        return candidates[int(dists.quantile(0.1, dim=1).argmax())]
+
+    @staticmethod
+    @torch.no_grad()
     def gen_px_coords(
         H: int,
         W: int,

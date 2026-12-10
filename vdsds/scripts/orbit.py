@@ -48,6 +48,9 @@ class OrbitFrames(ViewableScript):
                 "view": False,
                 "bg_color": [1.0, 1.0, 1.0],  # Color or None
             },
+            # Lambert variant for orbit renders: 'half' rescales the
+            # light/dot product into [0, 1] for a gentler look.
+            "shading": "soft",
             "path": {
                 "model": None,
                 "out_dir": "./recordings",
@@ -132,6 +135,7 @@ class OrbitFrames(ViewableScript):
         cfg = self.config
         return Renderer.basic(
             bg_color=torch.tensor(cfg.window.bg_color, device=self.device),
+            shading=cfg.shading,
             device=self.device,
         )
 

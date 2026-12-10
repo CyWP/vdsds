@@ -11,6 +11,7 @@ from torch import Tensor
 from ..utils.img import ImgUtils, Splimage
 from ..utils.quaternion import Quaternion
 from .camera import Camera, CameraCoordinates
+from .light import LightSource
 
 
 def camera_to_dict(camera: Camera) -> dict:
@@ -262,34 +263,62 @@ class Overlay:
 
 
 class ViewState:
-    """Everything about the current view: camera plus optional overlay.
+    """Everything about the current view: camera, optional overlay and light.
 
-    This is the snapshot unit captured into constraints.
+    This is the snapshot unit captured into constraints. The light is
+    stored so edit targets and constraint-view RGB losses can use the
+    exact same illumination.
     """
 
-    def __init__(self, camera: Camera, overlay: Overlay | None = None) -> None:
+    def __init__(
+        self,
+        camera: Camera,
+        overlay: Overlay | None = None,
+        light: LightSource | None = None,
+    ) -> None:
         self.camera = camera
         self.overlay = overlay
+        self.light = light
 
     def to_dict(self) -> dict:
         """Serialize to JSON-able types."""
         return {
             "camera": camera_to_dict(self.camera),
             "overlay": self.overlay.to_dict() if self.overlay is not None else None,
+            "light": (
+                {
+                    "origin": [float(v) for v in self.light.origin.tolist()],
+                    "strength": float(self.light.strength),
+                }
+                if self.light is not None
+                else None
+            ),
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> ViewState:
         """Rebuild a ViewState from :meth:`to_dict` output."""
         overlay = data.get("overlay", None)
+        light = data.get("light", None)
         return cls(
             camera=camera_from_dict(data["camera"]),
             overlay=Overlay.from_dict(overlay) if overlay is not None else None,
+            light=(
+                LightSource(
+                    origin=torch.tensor(light["origin"], dtype=torch.float32),
+                    strength=torch.tensor(light["strength"], dtype=torch.float32),
+                )
+                if light is not None
+                else None
+            ),
         )
 
     def copy(self) -> ViewState:
-        """Deep copy (camera and overlay tensors are cloned)."""
+        """Deep copy (camera, overlay and light tensors are cloned)."""
         return ViewState(
             camera=self.camera.copy(),
             overlay=self.overlay.copy() if self.overlay is not None else None,
+            light=self.light.copy().to(self.camera.device)
+            if self.light is not None
+            else None,
         )

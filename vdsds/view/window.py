@@ -140,6 +140,7 @@ class MainWindow(QMainWindow):
             ("Form (depth+silhouette)", "form"),
             ("Image (DDS)", "image"),
             ("Hold (pin geometry)", "hold"),
+            ("Edit (image edit)", "edit"),
         ):
             self.constraint_type_combo.addItem(name, ctype)
         action_layout.addWidget(self.constraint_type_combo)
@@ -154,6 +155,11 @@ class MainWindow(QMainWindow):
         self.constraint_prompt_btn = QPushButton("Set Prompt")
         self.constraint_prompt_btn.setEnabled(False)
         action_layout.addWidget(self.constraint_prompt_btn)
+        # Edit instruction for 'edit' constraints (the text fed to the
+        # image editor); 'Set Prompt' remains the diffusion concept.
+        self.constraint_edit_btn = QPushButton("Set Edit")
+        self.constraint_edit_btn.setEnabled(False)
+        action_layout.addWidget(self.constraint_edit_btn)
         self.constraint_type_btn = QPushButton("Set Type")
         self.constraint_type_btn.setEnabled(False)
         action_layout.addWidget(self.constraint_type_btn)
