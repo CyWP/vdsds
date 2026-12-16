@@ -1,6 +1,9 @@
+import hashlib
+import json
 import logging
 import math
 import random
+import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import ClassVar
@@ -24,8 +27,10 @@ from ..rendering.shader import (
     Normal,
     SoftLambertShader,
 )
+from ..rendering.view_state import Overlay, camera_to_dict
 from ..representations.constraints import (
     DEPTH_TYPES,
+    EDIT_TYPES,
     HOLD_TYPES,
     IMAGE_TYPES,
     PROMPT_TYPES,
@@ -40,7 +45,9 @@ from ..utils.config import Config
 from ..utils.deepfloyd import DeepFloydGuidance
 from ..utils.depth import DepthAnything
 from ..utils.img import ImgUtils, Splimage
+from ..utils.imgedit import ImageEditor
 from ..utils.quaternion import Quaternion
+from ..utils.rmbg import BackgroundRemover
 from ..utils.resize_right import resize
 from ..utils.spherical_basis import SphericalGaussianBasis
 from ..utils.video import write_video
@@ -174,10 +181,44 @@ class TrainModelSDS(ViewableScript):
         },
         "path": {
             "run_dir": None,
+            # Optional cache directory for generated 'edit' constraint
+            # targets. Files are keyed by constraint id, edit text and
+            # camera, so later runs skip the (expensive) edit inference.
+            "constraint_edit_dir": None,
+        },
+        # Qwen-Image-Edit-2511 (SDNQ uint4) settings for 'edit'
+        # constraints. It fits in ~22 GB peak VRAM, so no CPU offload is
+        # needed; 'cpu_offload' is an escape hatch for the full bf16
+        # weights. Avoid checkpoints that quantize the VAE (static output).
+        "edit": {
+            "model": "Disty0/Qwen-Image-Edit-2511-SDNQ-uint4-svd-r32",
+            "steps": 40,
+            # Lower CFG and a framing instruction keep edits from turning
+            # into caricatures or running off the canvas.
+            "true_cfg_scale": 2.5,
+            "instruction": (
+                "Keep the entire subject fully visible inside the frame "
+                "with clear margins; do not crop or extend it beyond the edges"
+            ),
+            "guidance_scale": 1.0,
+            "negative_prompt": " ",
+            "seed": 0,
+            "max_side": 1024,
+            # Fraction of the longer camera side added on *each* side of
+            # the source render before editing (default 25%). The margin keeps the edit
+            # model from running out of canvas (e.g. growing a snout into
+            # the frame edge); the result is cropped back to the camera.
+            "border": 0.4,
+            "cpu_offload": False,
+            "device": None,
         },
         "optim": {
             "epochs": 1500,
             "lr": 0.0025,
+            # Optional global gradient-norm clip (None disables). Useful
+            # for assets whose Poisson solve amplifies occasional large
+            # constraint-view gradients into an exploding deformation.
+            "grad_clip": None,
             "accum_steps": 2,
             "step_mode": "accum",  # Options: 'accum' (ours), 'meshup'
             "seed": None,
@@ -254,6 +295,12 @@ class TrainModelSDS(ViewableScript):
             # TrainModelSDS.depth_loss; wired as an epoch regularizer;
             # DA v3 load/infer/unload happens once before the run).
             "depth": 0.0,
+            # Pixel-wise MSE between the albedo render and the target
+            # image at each constraint view (foreground pixels only).
+            # Useful alongside silhouette in the geometry phase: it ties
+            # surface color/pattern to the edited target without going
+            # through the diffusion model.
+            "constraint_rgb": 0.0,
             # Constraint-view silhouette consistency loss (top-k
             # Chamfer against the constraint overlays' alpha; wired as
             # an epoch regularizer).
@@ -472,6 +519,161 @@ class TrainModelSDS(ViewableScript):
                 overlay.img = Splimage(gray)
         return constraints
 
+    def prepare_constraint_edits(self) -> None:
+        """Synthesize RGBA targets for 'edit' constraints before training.
+
+        Each edit constraint is rendered at its captured camera (the
+        viewer-matching half-Lambert chain over the starting geometry,
+        with alpha intact), composited over a background color chosen to
+        contrast with the shaded subject, then edited by
+        Qwen-Image-Edit-2511 and foreground-matted with RMBG. The RGBA
+        image is
+        attached to the constraint's view as an overlay, so the existing
+        silhouette and depth losses consume it like any other image
+        constraint. The constraint's *regular* prompt, if any, is left for
+        the view-dependent diffusion concepts.
+
+        With ``path.constraint_edit_dir`` the targets are cached as PNGs
+        keyed by constraint id, edit text and camera; later runs reuse them
+        and the overlays stay path-backed. Without it they live only in
+        memory for this run. Both models load and unload within their own
+        inference calls -- nothing stays resident after this method.
+        """
+        eligible = {
+            cid: c
+            for cid, c in select_constraints(self.constraints, EDIT_TYPES).items()
+            if c.view is not None
+            and c.view.camera is not None
+            and str(c.edit_prompt or "").strip()
+        }
+        if not eligible:
+            return
+        cfg = self.config.get("edit", None) or {}
+        path_cfg = self.config.get("path", None) or {}
+        cache_dir = path_cfg.get("constraint_edit_dir", None)
+        if cache_dir is not None:
+            cache_dir = Path(cache_dir)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        device = cfg.get("device", None) or self.device
+        run_dir = path_cfg.get("run_dir", None)
+        edit_out = Path(run_dir) / "edit_images" if run_dir is not None else None
+        if edit_out is not None:
+            edit_out.mkdir(parents=True, exist_ok=True)
+        qwen_cache = cache_dir / "qwen" if cache_dir is not None else None
+        if qwen_cache is not None:
+            qwen_cache.mkdir(parents=True, exist_ok=True)
+        generated = 0
+        for cid, constraint in eligible.items():
+            view = constraint.view
+            camera = view.camera.copy().to(self.device)
+            prompt = str(constraint.edit_prompt).strip()
+            instruction = str(cfg.get("instruction", "")).strip()
+            full_prompt = prompt + (", " + instruction if instruction else "")
+            cfg_scale = float(cfg.get("true_cfg_scale", 2.5))
+            # A generous margin (40% of the frame per side) plus the
+            # framing instruction keeps the edited subject inside view.
+            border = max(
+                1, round(float(cfg.get("border", 0.4)) * max(camera.H, camera.W))
+            )
+            digest = hashlib.sha1(
+                json.dumps(
+                    {
+                        "edit": full_prompt,
+                        "camera": camera_to_dict(camera),
+                        "border": border,
+                        "cfg": cfg_scale,
+                    },
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()[:12]
+            cache_path = (
+                cache_dir / f"{cid}_{digest}.png" if cache_dir is not None else None
+            )
+            # Overlay.image() fits the image's diagonal square into the
+            # camera frame. The edit target is already camera-sized, so
+            # undo that fit to keep it pixel-aligned with the render.
+            side = math.ceil(math.sqrt(camera.H**2 + camera.W**2))
+            fit = side / min(camera.H, camera.W)
+            light = LightSource.from_camera(
+                camera, strength=torch.tensor(1.5, device=self.device)
+            )
+            # Snapshot the exact light used for the edit source so the
+            # constraint-view RGB loss can reproduce it.
+            view.light = LightSource(
+                origin=light.origin.detach().cpu(),
+                strength=light.strength.detach().cpu(),
+            )
+            if cache_path is not None and cache_path.exists():
+                view.overlay = Overlay(str(cache_path), scale=fit, alpha=1.0)
+                if edit_out is not None:
+                    shutil.copy2(cache_path, edit_out / f"{cid}_{digest}_target.png")
+                    cached_qwen = (
+                        qwen_cache / f"{cid}_{digest}.png"
+                        if qwen_cache is not None
+                        else None
+                    )
+                    if cached_qwen is not None and cached_qwen.exists():
+                        shutil.copy2(
+                            cached_qwen, edit_out / f"{cid}_{digest}_qwen.png"
+                        )
+                continue
+            with torch.no_grad():
+                render = self.get_edit_renderer()(
+                    self.model.deformed(camera), camera, light
+                )["render"][0].clamp(0.0, 1.0).cpu()
+            bg = ImgUtils.background_color(render)
+            print(f"  {cid[:6]}: edit background {[round(float(v), 2) for v in bg]}")
+            alpha = render[3:4]
+            rgb = alpha * render[:3] + (1 - alpha) * bg.view(3, 1, 1)
+            padded = F.pad(rgb, (border, border, border, border))
+            padded[:, :border] = bg.view(3, 1, 1)
+            padded[:, -border:] = bg.view(3, 1, 1)
+            padded[:, :, :border] = bg.view(3, 1, 1)
+            padded[:, :, -border:] = bg.view(3, 1, 1)
+            edited = ImageEditor.edit(
+                padded[None],
+                [full_prompt],
+                device=device,
+                max_side=int(cfg.get("max_side", 1024)),
+                model_id=cfg.get("model", None),
+                cpu_offload=bool(cfg.get("cpu_offload", False)),
+                num_inference_steps=int(cfg.get("steps", 40)),
+                true_cfg_scale=cfg_scale,
+                guidance_scale=float(cfg.get("guidance_scale", 1.0)),
+                negative_prompt=cfg.get("negative_prompt", " "),
+                seed=cfg.get("seed", 0),
+            )
+            # Crop the bordered edit back to the constraint camera frame.
+            edited = edited[
+                :, :, border : border + camera.H, border : border + camera.W
+            ]
+            # Persist the raw Qwen output (before matting) both in the cache
+            # and in this run's folder.
+            if qwen_cache is not None:
+                ImgUtils.tensor2pil(edited).save(qwen_cache / f"{cid}_{digest}.png")
+            if edit_out is not None:
+                ImgUtils.tensor2pil(edited).save(edit_out / f"{cid}_{digest}_qwen.png")
+            rgba = BackgroundRemover.clean(
+                ImgUtils.resize(
+                    BackgroundRemover.remove(edited, device=device),
+                    camera.H,
+                    camera.W,
+                ),
+                background=bg.tolist(),
+            )
+            if cache_path is not None:
+                ImgUtils.tensor2pil(rgba).save(cache_path)
+                view.overlay = Overlay(str(cache_path), scale=fit, alpha=1.0)
+            else:
+                view.overlay = Overlay(Splimage(rgba[0]), scale=fit, alpha=1.0)
+            if edit_out is not None:
+                ImgUtils.tensor2pil(rgba).save(edit_out / f"{cid}_{digest}_target.png")
+            generated += 1
+        print(
+            f"Prepared {generated} edit target(s) for {len(eligible)} "
+            f"edit constraint(s)."
+        )
+
     def _prune_constraint_losses(self):
         """Zeroes constraint-view loss weights with no qualifying
         constraints.
@@ -488,6 +690,7 @@ class TrainModelSDS(ViewableScript):
         eligible = {
             "silhouette": (SILHOUETTE_TYPES, True),
             "depth": (DEPTH_TYPES, True),
+            "constraint_rgb": (SILHOUETTE_TYPES + IMAGE_TYPES, True),
             "constraint_sds": (IMAGE_TYPES, True),
             "hold": (HOLD_TYPES, False),
         }
@@ -641,6 +844,58 @@ class TrainModelSDS(ViewableScript):
             in_weight=in_weight,
         )
 
+    def get_albedo_renderer(self) -> Renderer:
+        """Renderer for constraint-view RGB loss: unshaded albedo only."""
+        if not hasattr(self, "_albedo_renderer"):
+            self._albedo_renderer = Renderer([Albedo(), Clamp()], device=self.device)
+        return self._albedo_renderer
+
+    def constraint_rgb_loss(self) -> Float[Tensor, ""]:
+        """MSE between the render and the target at constraint views.
+
+        A constraint that carries a light snapshot is rendered with that
+        exact illumination chain (the one used to produce its edit source),
+        so the comparison needs no de-shading. Older constraints without a
+        light fall back to the unshaded albedo render. Only foreground
+        target pixels (alpha > 0.5) are compared, so the edited image's
+        background cannot pull the surface color. Gradients flow through
+        the deformed mesh into the deformation weights.
+        """
+        albedo_renderer = None  # created only for constraints without a light
+        shaded_renderer = None
+        losses = []
+        for cid, constraint in select_constraints(
+            self.constraints, SILHOUETTE_TYPES + IMAGE_TYPES
+        ).items():
+            view = constraint.view if constraint is not None else None
+            overlay = view.overlay if view is not None else None
+            if overlay is None or view.camera is None:
+                continue
+            camera = view.camera.copy().to(self.device)
+            placed = overlay.image(camera.H, camera.W).to(self.device)
+            target = placed[:, :3]
+            mask = placed[:, 3:4] > 0.5
+            if not bool(mask.any()):
+                continue
+            deformed = self.model.deformed(camera)
+            if view.light is not None:
+                if shaded_renderer is None:
+                    shaded_renderer = self.get_edit_renderer()
+                render = shaded_renderer(deformed, camera, view.light.to(self.device))[
+                    "render"
+                ][:, :3]
+            else:
+                if albedo_renderer is None:
+                    albedo_renderer = self.get_albedo_renderer()
+                light = LightSource.from_camera(
+                    camera, strength=torch.tensor(1.5, device=self.device)
+                )
+                render = albedo_renderer(deformed, camera, light)["render"][:, :3]
+            losses.append(((render - target) * mask).square().sum() / (mask.sum() * 3))
+        if not losses:
+            raise ValueError("Constraint RGB loss requires constraints with images.")
+        return torch.stack(losses).mean()
+
     def constraint_cond_embed(self, cid: str) -> Float[Tensor, "T D"]:
         """The shared DDS conditioning embedding for one constraint.
 
@@ -722,6 +977,23 @@ class TrainModelSDS(ViewableScript):
                 device=self.device,
             )
         return self._dds_renderer
+
+    def get_edit_renderer(self) -> Renderer:
+        """Renderer for edit sources: half-Lambert chain with alpha intact.
+
+        Unlike the DDS renderer, no background is composited in the shader:
+        each edit constraint picks a background color that is absent from
+        its own shaded subject (see :meth:`ImgUtils.background_color`), and
+        that color is composited afterwards.
+        """
+        if not hasattr(self, "_edit_renderer"):
+            self._edit_renderer = Renderer.basic(
+                bg_color=torch.zeros(3, device=self.device),
+                shading="half",
+                background=False,
+                device=self.device,
+            )
+        return self._edit_renderer
 
     def constraint_sds_loss(self, draws: int | None = None) -> Float[Tensor, ""]:
         """Paired-noise DDS loss over the 'image' constraints.
@@ -824,9 +1096,15 @@ class TrainModelSDS(ViewableScript):
         # Viewer-matching chain and light (the references were
         # captured with it): the paired difference is then mostly
         # geometry, not shading.
-        light = LightSource.from_camera(
-            camera, strength=torch.tensor(1.5, device=self.device)
-        )
+        # Reuse the light captured with the edit constraint when present:
+        # the target was rendered with it, so keeping it removes a shading
+        # mismatch from the paired score difference.
+        if view.light is not None:
+            light = view.light.to(self.device)
+        else:
+            light = LightSource.from_camera(
+                camera, strength=torch.tensor(1.5, device=self.device)
+            )
         render = self.get_dds_renderer()(data, camera, light)["render"]
         # Render content mask from the depth renderer (no grad): the
         # training render already composites its background away.
@@ -1032,10 +1310,6 @@ class TrainModelSDS(ViewableScript):
         device = self.device
         config = self.config
         self._apply_profile()
-        self.constraints = self.get_constraints()
-        if self.constraints:
-            print(f"Loaded {len(self.constraints)} constraint(s) for training.")
-        self._prune_constraint_losses()
         if config.path.run_dir is None:
             # CLI runs often omit the run dir; derive one so finish()
             # has somewhere to write the deformation, logs and config.
@@ -1044,6 +1318,13 @@ class TrainModelSDS(ViewableScript):
             run_dir = Path("outputs") / datetime.now().strftime("%Y%m%d_%H%M%S")
             config.path.run_dir = str(run_dir)
             print(f"No 'path.run_dir' set; artifacts will go to {run_dir}.")
+        self.constraints = self.get_constraints()
+        if self.constraints:
+            print(f"Loaded {len(self.constraints)} constraint(s) for training.")
+            # Must precede pruning/depth prep: the generated overlays are
+            # what makes 'edit' constraints qualify for those losses.
+            self.prepare_constraint_edits()
+        self._prune_constraint_losses()
         def _phase_depth(p: dict) -> float:
             # Schedule phases may carry dotted keys ('loss.depth') or
             # nested dicts ({'loss': {'depth': ...}}) depending on how
@@ -1421,6 +1702,7 @@ class TrainModelSDS(ViewableScript):
             epoch_loss += reconstruction_loss.item()
         loss_dict["reconstruction_loss"] = epoch_loss
         self._apply_regularizers(cameras, loss_dict)
+        self._clip_grads()
         optimizer.step()
         return loss_dict
 
@@ -1472,6 +1754,7 @@ class TrainModelSDS(ViewableScript):
             reconstruction_loss.backward(retain_graph=True)
             epoch_loss += reconstruction_loss.item()
             self._apply_regularizers(cameras, loss_dict)
+            self._clip_grads()
             optimizer.step()
         loss_dict["reconstruction_loss"] = epoch_loss
         return loss_dict
@@ -1542,6 +1825,11 @@ class TrainModelSDS(ViewableScript):
         # constraint set, so no accumulation-step compensation.
         if cfg.loss.silhouette != 0.0:
             regs["silhouette"] = (self.silhouette_loss(), cfg.loss.silhouette)
+        if cfg.loss.constraint_rgb != 0.0:
+            regs["constraint_rgb"] = (
+                self.constraint_rgb_loss(),
+                cfg.loss.constraint_rgb,
+            )
         if cfg.loss.depth != 0.0:
             regs["depth"] = (self.depth_loss(), cfg.loss.depth)
         if cfg.loss.constraint_sds != 0.0:
@@ -1552,6 +1840,11 @@ class TrainModelSDS(ViewableScript):
         if cfg.loss.hold != 0.0:
             regs["hold"] = (self.hold_loss(), cfg.loss.hold)
         return regs
+
+    def _clip_grads(self) -> None:
+        clip = self.config.optim.get("grad_clip", None)
+        if clip is not None:
+            torch.nn.utils.clip_grad_norm_(self.model.get_parameters(), float(clip))
 
     def _apply_regularizers(
         self, cameras: list[tuple[Camera, Camera]], loss_dict: dict[str, any]
@@ -1567,6 +1860,12 @@ class TrainModelSDS(ViewableScript):
             cameras, self.config.optim.accum_steps
         ).items():
             weighted = loss * weight
+            if not weighted.requires_grad:
+                # E.g. a depth loss with no rendered geometry returns a
+                # detached zero. There is nothing to update this epoch.
+                print(f"Skipping non-differentiable regularizer '{name}'.")
+                loss_dict[f"{name}_loss"] = weighted.item()
+                continue
             weighted.backward()
             loss_dict[f"{name}_loss"] = weighted.item()
 
@@ -2170,6 +2469,8 @@ class TrainModelSDS(ViewableScript):
         if cfg.post.orbit:
             orbit_cfg = {
                 "model": cfg.model,
+                # Softer half-Lambert lighting for end-of-run orbit videos.
+                "shading": "half",
                 "camera": {
                     "orthographic": cfg.camera.orthographic,
                     "ortho_scale": cfg.camera.ortho_scale,

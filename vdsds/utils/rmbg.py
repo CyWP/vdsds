@@ -20,6 +20,8 @@ be swapped in via code/config without touching the call sites.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -158,3 +160,58 @@ class BackgroundRemover:
         mattes = cls._run_mattes(spl, device=device)
         alpha = torch.stack(mattes).unsqueeze(1)  # (B, 1, H, W)
         return torch.cat([spl, alpha], dim=1)
+
+    @classmethod
+    def clean(
+        cls,
+        imgs: Float[Tensor, "B 4 H W"],
+        background: Sequence[float] | None = None,
+        threshold: float = 0.5,
+        bg_distance: float = 0.2,
+    ) -> Float[Tensor, "B 4 H W"]:
+        """Clean a matte: drop background-colored regions and small blobs.
+
+        Edit models often repaint a chroma-key background, and RMBG can
+        label patches of it as foreground. Removing pixels close to the
+        known background color, then keeping only the largest connected
+        component and filling its holes, yields a usable silhouette
+        target for the silhouette loss.
+
+        Args:
+            imgs: RGBA batch (B, 4, H, W) in [0, 1].
+            background: Background RGB used for the source render; pixels
+                within ``bg_distance`` of it are removed from the matte.
+            threshold: Alpha cutoff for the binary foreground mask.
+            bg_distance: RGB distance to the background for removal.
+
+        Returns:
+            out: RGBA batch with the cleaned matte in alpha.
+        """
+        import numpy as np
+        from scipy import ndimage
+
+        out = imgs.clone()
+        bg = (
+            torch.tensor(background, device=imgs.device).view(1, 3, 1, 1)
+            if background is not None
+            else None
+        )
+        for b in range(imgs.shape[0]):
+            alpha = imgs[b, 3]
+            arr = (alpha > threshold).cpu().numpy()
+            labels, n = ndimage.label(arr)
+            if n:
+                sizes = ndimage.sum(arr, labels, range(1, n + 1))
+                arr = labels == (int(np.argmax(sizes)) + 1)
+            # Fill the subject's interior first, then punch out any pixels
+            # matching the (known) background color: filling afterwards
+            # would put chroma-key patches straight back into the matte.
+            arr = ndimage.binary_fill_holes(arr)
+            if bg is not None:
+                dist = torch.linalg.vector_norm(imgs[b, :3] - bg[0], dim=0)
+                arr = arr & (dist.cpu().numpy() > bg_distance)
+            arr = ndimage.binary_dilation(arr, iterations=1)
+            out[b, 3] = torch.as_tensor(
+                arr, device=alpha.device, dtype=alpha.dtype
+            ) * alpha
+        return out

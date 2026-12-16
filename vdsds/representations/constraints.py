@@ -13,28 +13,43 @@ from ..rendering.view_state import ViewState
 # Constraint kinds. 'image' adds the paired-noise DDS loss (the image is
 # a diffusion reference); 'depth'/'silhouette' select the corresponding
 # regularizer; 'form' enables both; 'hold' pins the deformation
-# displacement to zero over the constraint's captured region. None is
-# the legacy behavior: the constraint participates in depth AND
-# silhouette (and prompts) as before the type field existed.
+# displacement to zero over the constraint's captured region. 'edit'
+# carries an edit instruction instead of an image: training renders the
+# model at the constraint's camera and edits that render, then uses the
+# result as the silhouette/depth target. None is the legacy behavior:
+# the constraint participates in depth AND silhouette (and prompts) as
+# before the type field existed.
 CONSTRAINT_TYPES: tuple[str, ...] = (
     "depth",
     "silhouette",
     "form",
     "image",
     "hold",
+    "edit",
 )
 
 # Type participation per regularizer. Legacy (None) constraints keep
 # their old all-of-the-above behavior except for DDS ('image' only).
 # 'hold' is purely geometric: it never feeds prompts, depth,
-# silhouette or DDS.
-DEPTH_TYPES: tuple[str | None, ...] = (None, "depth", "form")
-SILHOUETTE_TYPES: tuple[str | None, ...] = (None, "silhouette", "form")
+# silhouette or DDS. 'edit' contributes the generated edited image to
+# depth/silhouette, but never to DDS; its own edit text is an editing
+# instruction, not a diffusion concept.
+DEPTH_TYPES: tuple[str | None, ...] = (None, "depth", "form", "edit")
+SILHOUETTE_TYPES: tuple[str | None, ...] = (None, "silhouette", "form", "edit")
 IMAGE_TYPES: tuple[str | None, ...] = ("image",)
 HOLD_TYPES: tuple[str | None, ...] = ("hold",)
+EDIT_TYPES: tuple[str | None, ...] = ("edit",)
 # 'hold' constraints are geometric pins; their text (if any) is a
-# label, not a concept prompt.
-PROMPT_TYPES: tuple[str | None, ...] = (None, "depth", "silhouette", "form", "image")
+# label, not a concept prompt. An 'edit' constraint's optional regular
+# prompt is a concept (its edit_prompt is not).
+PROMPT_TYPES: tuple[str | None, ...] = (
+    None,
+    "depth",
+    "silhouette",
+    "form",
+    "image",
+    "edit",
+)
 
 
 def select_constraints(
@@ -57,9 +72,10 @@ def select_constraints(
 class Constraint:
     """Container for constraint data as captured from the view.
 
-    Holds a serialized ViewState snapshot plus the text prompt that was
-    provided when the constraint was created or updated, and the kind
-    of constraint (which losses/training signals consume it).
+    Holds a serialized ViewState snapshot, the text prompt provided when
+    the constraint was created or updated, the kind of constraint (which
+    losses/training signals consume it), and an optional edit instruction
+    used by 'edit' constraints to synthesize their target image.
     """
 
     def __init__(
@@ -67,12 +83,16 @@ class Constraint:
         view: ViewState,
         prompt: str = "",
         type: str | None = None,
+        edit_prompt: str = "",
     ) -> None:
         """
         Args:
             view: The captured ViewState (camera plus overlay).
             prompt: The user-provided text prompt for this constraint.
             type: One of CONSTRAINT_TYPES, or None for legacy behavior.
+            edit_prompt: Editing instruction for 'edit' constraints.
+                Applied to a render of the model at the constraint's
+                camera to produce the silhouette/depth target.
         """
         if type is not None and type not in CONSTRAINT_TYPES:
             raise ValueError(
@@ -82,6 +102,7 @@ class Constraint:
         self.view = view
         self.prompt = prompt
         self.type = type
+        self.edit_prompt = edit_prompt
 
     # ACCESS / MUTATION
 
@@ -102,6 +123,12 @@ class Constraint:
             )
         self.type = type
 
+    def get_edit_prompt(self) -> str:
+        return self.edit_prompt
+
+    def set_edit_prompt(self, edit_prompt: str) -> None:
+        self.edit_prompt = edit_prompt
+
     # SERIALIZATION
 
     def to_dict(self) -> dict:
@@ -109,6 +136,7 @@ class Constraint:
         return {
             "prompt": self.prompt,
             "type": self.type,
+            "edit_prompt": self.edit_prompt,
             "view": self.view.to_dict() if self.view is not None else None,
         }
 
@@ -117,7 +145,8 @@ class Constraint:
         """Rebuild a Constraint from :meth:`to_dict` output.
 
         Legacy files without a 'type' key load as None (the legacy
-        behavior: depth + silhouette + prompt).
+        behavior: depth + silhouette + prompt); files without an
+        'edit_prompt' key load with an empty instruction.
         """
         view = data.get("view", None)
         type = data.get("type", None)
@@ -130,6 +159,7 @@ class Constraint:
             view=ViewState.from_dict(view) if view is not None else None,
             prompt=data.get("prompt", ""),
             type=type,
+            edit_prompt=data.get("edit_prompt", ""),
         )
 
 
@@ -172,13 +202,20 @@ class ConstraintManager:
     def __contains__(self, cid: str) -> bool:
         return cid in self._constraints
 
-    def add(self, view: ViewState, prompt: str = "", type: str | None = None) -> str:
+    def add(
+        self,
+        view: ViewState,
+        prompt: str = "",
+        type: str | None = None,
+        edit_prompt: str = "",
+    ) -> str:
         """Register a new constraint from a ViewState snapshot.
 
         Args:
             view: The captured ViewState (camera plus overlay).
             prompt: The user-provided text prompt.
             type: Constraint kind (CONSTRAINT_TYPES or None/legacy).
+            edit_prompt: Editing instruction for 'edit' constraints.
 
         Returns:
             out: The generated unique id of the new constraint.
@@ -186,7 +223,9 @@ class ConstraintManager:
         cid = uuid.uuid4().hex
         self._constraints = {
             **self._constraints,
-            cid: Constraint(view=view, prompt=prompt, type=type),
+            cid: Constraint(
+                view=view, prompt=prompt, type=type, edit_prompt=edit_prompt
+            ),
         }
         self.save()
         return cid
@@ -219,6 +258,13 @@ class ConstraintManager:
         if cid not in self._constraints:
             raise KeyError(cid)
         self._constraints[cid].set_type(type)
+        self.save()
+
+    def set_edit_prompt(self, cid: str, edit_prompt: str) -> None:
+        """Replace an 'edit' constraint's editing instruction."""
+        if cid not in self._constraints:
+            raise KeyError(cid)
+        self._constraints[cid].set_edit_prompt(edit_prompt)
         self.save()
 
     # SERIALIZATION

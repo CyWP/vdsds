@@ -73,7 +73,10 @@ class View(QApplication):
         self.constraints = ConstraintManager(constraints_path)
         # The view state shares the viewer's camera reference, so orbit,
         # pan and zoom act on one camera instance only.
-        self.view_state = ViewState(camera=self.viewer.camera)
+        self.view_state = ViewState(
+            camera=self.viewer.camera,
+            light=self.viewer.light.copy() if self.viewer.light is not None else None,
+        )
         self._cid_by_row: dict[int, str] = {}
         # One-shot screenshot hook: set by the UI to catch the next
         # update() frame and save it.
@@ -198,6 +201,7 @@ class View(QApplication):
         w.constraint_set_view_btn.clicked.connect(self._set_constraint_view_selected)
         w.constraint_jump_btn.clicked.connect(self._jump_constraint_selected)
         w.constraint_prompt_btn.clicked.connect(self._set_constraint_prompt_selected)
+        w.constraint_edit_btn.clicked.connect(self._set_constraint_edit_selected)
         w.constraint_type_btn.clicked.connect(self._set_constraint_type_selected)
         w.constraint_delete_btn.clicked.connect(self._delete_constraint_selected)
         w.constraint_save_btn.clicked.connect(self._save_constraints_dialog)
@@ -210,22 +214,38 @@ class View(QApplication):
         return combo.currentData()
 
     def _add_constraint_dialog(self):
+        ctype = self._selected_type()
+        if ctype == "edit":
+            # An edit constraint is defined by its edit instruction; the
+            # regular prompt (if any) is set separately for diffusion.
+            edit = self._request_prompt("Add Edit", "Edit instruction:")
+            if edit is not None:
+                self.add_constraint(ctype=ctype, edit_prompt=edit)
+            return
         prompt = self._request_prompt("Add Constraint", "Prompt:")
         if prompt is not None:
-            self.add_constraint(prompt, ctype=self._selected_type())
+            self.add_constraint(prompt, ctype=ctype)
 
-    def add_constraint(self, prompt: str = "", ctype: str | None = None) -> str:
+    def add_constraint(
+        self,
+        prompt: str = "",
+        ctype: str | None = None,
+        edit_prompt: str = "",
+    ) -> str:
         """Capture the current view state as a new constraint.
 
         Args:
-            prompt: Optional text prompt stored with the constraint.
+            prompt: Optional diffusion concept prompt for the constraint.
             ctype: Constraint kind ('depth', 'silhouette', 'form',
-                'image'); None for legacy behavior.
+                'image', 'hold', 'edit'); None for legacy behavior.
+            edit_prompt: Edit instruction for 'edit' constraints.
 
         Returns:
             out: The generated unique id of the new constraint.
         """
-        cid = self.constraints.add(self.view_state.copy(), prompt, type=ctype)
+        cid = self.constraints.add(
+            self.view_state.copy(), prompt, type=ctype, edit_prompt=edit_prompt
+        )
         self._refresh_constraint_list()
         return cid
 
@@ -261,6 +281,7 @@ class View(QApplication):
         self.view_state = ViewState(
             camera=self.viewer.camera,
             overlay=view.overlay.copy() if view.overlay is not None else None,
+            light=view.light.copy() if view.light is not None else None,
         )
 
     def _set_constraint_prompt_selected(self):
@@ -274,6 +295,19 @@ class View(QApplication):
     def set_constraint_prompt(self, cid: str, prompt: str):
         """Replace a constraint's text prompt."""
         self.constraints.set_prompt(cid, prompt)
+        self._refresh_constraint_list()
+
+    def _set_constraint_edit_selected(self):
+        cid = self._selected_cid()
+        if cid is None:
+            return
+        edit = self._request_prompt("Set Edit", "Edit instruction:")
+        if edit is not None:
+            self.set_constraint_edit_prompt(cid, edit)
+
+    def set_constraint_edit_prompt(self, cid: str, edit_prompt: str):
+        """Replace an 'edit' constraint's editing instruction."""
+        self.constraints.set_edit_prompt(cid, edit_prompt)
         self._refresh_constraint_list()
 
     def _set_constraint_type_selected(self):
@@ -320,6 +354,9 @@ class View(QApplication):
         self._cid_by_row = {}
         for row, (cid, constraint) in enumerate(self.constraints.items().items()):
             label = constraint.prompt or "<unnamed>"
+            if constraint.type == "edit" and constraint.edit_prompt:
+                edit = f"edit: {constraint.edit_prompt}"
+                label = f"{label} ({edit})" if constraint.prompt else edit
             entry = f"{label}   {cid[:6]}"
             if constraint.type is not None:
                 entry = f"[{constraint.type}] {entry}"
@@ -349,6 +386,7 @@ class View(QApplication):
             w.constraint_set_view_btn,
             w.constraint_jump_btn,
             w.constraint_prompt_btn,
+            w.constraint_edit_btn,
             w.constraint_type_btn,
             w.constraint_delete_btn,
         ):
